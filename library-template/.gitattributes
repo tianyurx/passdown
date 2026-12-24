@@ -1,0 +1,6 @@
+# Generated files: keep both sides when two apps wrote at once; the next save writes them again.
+SUMMARY.md merge=union
+INDEX.md merge=union
+/README.md merge=union
+/PROCESSING.md merge=union
+SEARCH-WORDS.tsv merge=union
