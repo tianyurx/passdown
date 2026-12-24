@@ -351,6 +351,21 @@ class Library(unittest.TestCase):
         self.assertIn("Every page is in three languages", self.ok("open_project", project="app")["rules"])
         self.assertNotIn("Every page is in two languages", self.ok("open_project", project="app")["rules"])
 
+    def test_room_for_standing_rules_grows_with_the_project(self):
+        long = [dict(type="preference", text=f"Own rule {i} " + "x" * 290) for i in range(12)]
+        self.save(*[dict(type="preference", everywhere=True, text=f"Everywhere {i} " + "y" * 390) for i in range(2)])
+        self.save(*long[:4])
+        got = self.ok("open_project", project="app")
+        self.assertEqual(len(got["rules"]), 6)  # more than the small limit, and all of them come along
+        self.assertNotIn("didn't fit in rules", got["next"])
+        self.save(*long[4:])
+        got = self.ok("open_project", project="app")
+        self.assertLessEqual(sum(map(len, got["rules"])), s.RULES)
+        self.assertEqual(sum(r.startswith("Everywhere") for r in got["rules"]), 2)  # the project's own rules can't push these out
+        self.assertIn("didn't fit in rules", got["next"])
+        self.assertEqual(self.ok("list_records", project="_all", type="preference")["counts"], dict(preference=2))
+        self.assertLessEqual(sum(map(len, self.ok("open_project", project="app", small=True)["rules"])), s.RULES_SMALL)
+
     def test_search_words(self):
         a, b = self.save(dict(type="decision", text="Cards are charged after approval", also="扣款 付钱"), dict(type="decision", text="Refunds take a week"))
         self.assertEqual(self.ok("find_records", query="什么时候扣款")["records"][0]["id"], a["id"])

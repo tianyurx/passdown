@@ -50,7 +50,8 @@ HANDLING = dict(keep="继续", ask="等你定", wait="等日期", close="已收�
 TURNS = 3  # how often next_work hands out the same piece of work in a day
 OUTCOMES = ("accepted", "edited", "rejected")
 BRIEF = 6000         # characters of records in open_project
-RULES = 1200         # characters of standing rules that always come along: word search can't find a rule the message doesn't hint at
+RULES = 3000         # the most characters of standing rules that always come along: word search can't find a rule the message doesn't hint at. A project brings only the rules it has, so a simple one stays short
+RULES_SMALL = 1200   # the same for a small model
 SMALL = 1500         # the same for a small model on the person's computer, where every character costs time
 TITLES_SHOWN = 20    # titles of what didn't fit in open_project
 PAGE = 150           # titles in one list_records answer
@@ -410,10 +411,15 @@ def open_project(a, app):
     said, small = str(a.get("task") or ""), a.get("small") is True
     fit = fitting([r for r in mine if r["type"] != "skill"] + [r for r in live if r["project"] == ALL] + [r for r in rows if r["type"] == "skill" and r["state"] == "in_use"], said) if said else {}
     given = {r["id"] for r in fit.get("records", [])}
-    rules, space = [], RULES
-    for r in sorted((r for r in live if r["id"] not in given and (r.get("handling") == "rule" or r["type"] == "preference")), key=lambda r: (r.get("handling") != "rule", r["project"] == ALL, r["type"])):
-        line = ("Rejected: " if r["type"] == "rejected" else "") + r["text"]
-        if len(line) <= space:
+    standing = sorted((r for r in live if r["id"] not in given and (r.get("handling") == "rule" or r["type"] == "preference")), key=lambda r: (r.get("handling") != "rule", r["project"] == ALL, r["type"]))
+    lines = {r["id"]: ("Rejected: " if r["type"] == "rejected" else "") + r["text"] for r in standing}
+    rules, space = [], RULES_SMALL if small else RULES
+    kept = 0 if small else min(space // 2, sum(len(lines[r["id"]]) for r in standing if r["project"] == ALL))  # room the project's own rules can't take from those for all projects
+    for r in standing:
+        line = lines[r["id"]]
+        if r["project"] == ALL:
+            kept = max(0, kept - len(line))
+        if len(line) <= space - (0 if r["project"] == ALL else kept):
             space -= len(line)
             rules.append(line)
             given.add(r["id"])
@@ -434,6 +440,8 @@ def open_project(a, app):
     extra = dict(not_shown=len(more), titles_not_shown=[f"{r['id']} {r['type']}: {short(r['text'], 40)}" for r in more[:0 if small else TITLES_SHOWN]], clashes=clashes(mine), repeated_tasks=repeated(mine), skills_to_improve=weak(mine), unreadable_files=bad)
     out.update({k: v for k, v in extra.items() if v})
     say = ["rules hold for all work in this project."] if rules else []
+    if not small and any(r["id"] not in given for r in standing):
+        say.append("Some standing rules didn't fit in rules. Before you change or publish anything, read them: list_records for this project and for _all, type preference, and the rules among titles_not_shown.")
     say += ["Start from for_this_task."] if fit.get("records") else [fit["advice"]] if fit else []
     say += ["Go on with the work they mean, from its next step. Say in one line what was decided and what you do now. If another app updated that work minutes ago, ask whether it is still busy with it."]
     if more:
@@ -521,7 +529,7 @@ def weak(rows):
 def list_records(a, app):
     """The directory for an AI app: one short line per record, so it reads titles first and opens only what it needs."""
     note = fresh()
-    name = slug(a.get("project"))
+    name = ALL if a.get("project") == ALL else slug(a.get("project"))
     rows = [r for r in reversed(load(name)[0]) if r["state"] != "replaced" and r["type"] not in ("run", "review")]
     if not rows:
         raise Refused("No such project. open_project without a name lists them.")
