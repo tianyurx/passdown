@@ -49,11 +49,24 @@ codex mcp add ai-assets -- python3 ~/passdown/server.py
 
 **自动更新**：在 Claude Code 和 Codex 的 `SessionStart` 和 `Stop` 两个钩子里都运行 `python3 ~/passdown/server.py hook`。开始时自动带出项目记录；文件改了却没更新资产库时，会让 AI 先补上再结束。只聊天、没改文件的时候不拦。同一个会话最多每 15 分钟提醒一次。会话没存就关掉的，下一个 AI 打开同一个文件夹时会看到上次留下的提交标题和文件名，再补一条短记录；不存聊天原话。不想接资产库的项目，把名字写进记录仓库的 `EXCLUDE.txt`，一行一个。没有钩子的手机应用只能靠说明提醒，不保证每次都存。
 
+**固定说明（建议加上）**：钩子没开或用不了时，AI 常常拖到最后才存，中途换走就会丢进度。把下面三句放进应用自己的全局说明文件：Codex 是 `~/.codex/AGENTS.md`，Claude Code 是 `~/.claude/CLAUDE.md`。12-25 用关掉钩子的 Codex 试过：不加时 6 次里只有 2 次每一轮都存，加了之后 6 次每一轮都存；项目里有 11 件事没做完、又没说接哪件时，不加 5 次里只有 1 次提到其他几件，加了 3 次都提到。
+
+```
+# ai-assets library
+
+- When the person starts or continues work, call the ai-assets tool open_project first.
+- In every turn in which you changed files, or the person decided, rejected or corrected something: call save_records before your final answer. Save the decision, and a work record under the same name as before (all that is done so far and checked, the next step, where). Never leave it for the end of the conversation: this app can be closed at any moment, and the next AI app knows only what is saved.
+- When they continue without naming a task and open_project lists several unfinished ones (open_work), say which one you take and name the others in one line, so they can pick another.
+```
+
+**接手时带什么**：除了没做完的事，还带最近做完的几件（`finished`），接手的 AI 才说得全做到哪了。没做完的不止一件、你又没说接哪件时，会列出全部（`open_work`），让 AI 说明接哪件、还有哪些。同一件事的新进度如果漏了旧进度里的内容，保存时会提醒补全。
+
 它用电脑上已有的 GitHub 登录，自己不保存任何凭据。如果记录仓库变成公开的，它会拒绝保存。
 
-**要知道的三件事**
+**要知道的四件事**
 
 - 每条记录是一个文件，从不改写。改动是一条新记录，所以能撤销，两个 AI 同时写也不会互相覆盖。
+- 先存到这台电脑，再发到 GitHub。没发出去会明说，下次保存或打开项目时自动补发；会话中途被关掉，已写下的记录也会在下次补上。只发记录，仓库里你自己没推的其他提交不会被带出去。
 - 删掉的内容仍留在 git 历史里，所以疑似密码、密钥和卡号会直接拒收。这种识别不可能全对，不要主动写进来。
 - 测试由你自己的 AI 出答案和打分，没有第三方复核。电脑上有 Claude Code 2.1.269 以上时，用它自带的 `claude plugin eval` 跑更可靠：每题在空白环境里各答一遍，一遍带技能，一遍不带，再由另一个模型逐条打分。`test_skill` 加 `folder: true` 会写好题目并给出命令，`record_test` 直接读它的报告。它用你自己的订阅额度，题目放在 `~/.cache/ai-assets/tests`，不进仓库。
 
@@ -63,7 +76,7 @@ Passdown is the handover note between your AI apps: an MCP server for a personal
 
 This repository holds only code, tests and docs. The records are in a separate private repository of your own: `~/ai-assets`, or the folder in `AI_ASSETS_DIR`. If that folder is missing, the server says so instead of showing an empty library. For a new library, create a private repository, clone it to `~/ai-assets`, and commit the files from [library-template](library-template) to `main`.
 
-It keeps work in progress (what is done, the next step, where the files are) and six kinds of records: memory, skills (used only after passing at least 3 tests), tools, tests, feedback, and demand/channels/services. The front page of the records' repository is the directory: projects, unfinished work, and one line per record; it is rebuilt at every save, and AI apps read the same list with `list_records`. Sorting old records (`save_review`) is stored apart in `processing/` and never changes them. `next_work` hands an app the next task that needs nothing from the person, when they ask it to keep going. To connect a computer, run the four commands above; it needs git and Python 3.9+, uses the GitHub sign-in already on the computer and stores no credentials. It refuses to save when the records' repository is public. Run `python3 ~/passdown/server.py hook` from the SessionStart and Stop hooks of Claude Code and Codex: a session then starts with what is saved, and is asked to save when files changed (at most once in 15 minutes). If a session closes without saving, the next one in that folder is told the commit titles and file names it left, never what was said. Projects named in `EXCLUDE.txt` are left alone. Phone apps have no such hooks; there it depends on the app following the instructions.
+It keeps work in progress (what is done, the next step, where the files are) and six kinds of records: memory, skills (used only after passing at least 3 tests), tools, tests, feedback, and demand/channels/services. The front page of the records' repository is the directory: projects, unfinished work, and one line per record; it is rebuilt at every save, and AI apps read the same list with `list_records`. Sorting old records (`save_review`) is stored apart in `processing/` and never changes them. `next_work` hands an app the next task that needs nothing from the person, when they ask it to keep going. To connect a computer, run the four commands above; it needs git and Python 3.9+, uses the GitHub sign-in already on the computer and stores no credentials. It refuses to save when the records' repository is public. A save is committed on the computer first and then sent; what couldn't be sent, or was cut off when a session closed, goes out at the next save or `open_project`. Only records are sent, never other commits of yours in that repository. Run `python3 ~/passdown/server.py hook` from the SessionStart and Stop hooks of Claude Code and Codex: a session then starts with what is saved, and is asked to save when files changed (at most once in 15 minutes). If a session closes without saving, the next one in that folder is told the commit titles and file names it left, never what was said. Projects named in `EXCLUDE.txt` are left alone. Phone apps have no such hooks; there it depends on the app following the instructions. Without hooks an app tends to save late, and a switch in the middle loses work: put the three lines above (under "固定说明") into the app's own global instructions, `~/.codex/AGENTS.md` for Codex and `~/.claude/CLAUDE.md` for Claude Code. Tried on 2026-12-25 with Codex and its hooks off: it saved in every turn in 2 of 6 runs without them and in 6 of 6 with them. `open_project` also returns the last pieces of finished work (`finished`) and, when several tasks are unfinished and the message names none, all of them (`open_work`), so the next app can say how far things are and what else is open.
 
 ChatGPT (written from OpenAI's documentation of December 2026; not yet checked in a real ChatGPT): the desktop app shares its MCP settings with Codex, so after `codex mcp add` it is there too, under Settings → MCP servers, to read and to save. ChatGPT on the web only connects to an address on the internet. Your records need not go to anyone's server for that: OpenAI's [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) lets its `tunnel-client` start this server on your own computer (`--mcp-command "python3 ~/passdown/server.py"`); then choose Tunnel under Plugins → Add custom MCP server. The computer has to be on. On the web, Pro can only use the tools that read (open a project, list, find, use a skill) and cannot save; Business, Enterprise and Edu can save. The phone apps cannot add a server.
 

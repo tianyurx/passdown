@@ -1,4 +1,5 @@
 """python3 -m unittest      Real git, with a local folder in place of GitHub."""
+import contextlib
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -129,6 +131,185 @@ class Library(unittest.TestCase):
         self.at(self.b)
         self.assertEqual(self.ok("open_project", project="app")["records"]["goal"][0]["text"], "Later")
 
+    # What was called saved must reach the other computers, whatever happens in between
+
+    def hub_has(self, words_):
+        return subprocess.run(["git", "-C", str(self.hub), "grep", "-q", words_, "main", "--", "projects/*/*/*.md"], capture_output=True).returncode == 0
+
+    def test_a_lock_left_by_git_is_not_called_saved(self):
+        self.save(dict(type="goal", text="Go"))
+        lock = self.a / ".git/index.lock"
+        lock.touch()
+        self.assertIn("git on this computer refused", self.no("save_records", project="app", records=[dict(type="decision", text="Blue cover")]))
+        self.assertFalse(self.hub_has("Blue cover"))
+        os.utime(lock, (1, 1))  # left behind long ago
+        self.assertTrue(self.save(dict(type="decision", text="Blue cover"))[0]["already"])
+        self.assertTrue(self.hub_has("Blue cover"))
+        self.assertEqual(sh("git", "-C", str(self.a), "status", "--porcelain"), "")
+
+    def test_closed_between_writing_and_committing(self):
+        for cut in ("commit", "git"):  # before anything reached git, and after git add
+            real = getattr(s, cut)
+            def stop(*a, **k):
+                if cut == "commit" or a[0] == "commit":
+                    raise KeyboardInterrupt
+                return real(*a, **k)
+            with mock.patch.object(s, cut, stop), self.assertRaises(KeyboardInterrupt):
+                s.call("save_records", dict(project="app", records=[dict(type="decision", text=f"Cut off at {cut}")]), "Test")
+            self.assertFalse(self.hub_has(f"Cut off at {cut}"))
+            self.ok("open_project", project="app") if cut == "git" else self.save(dict(type="decision", text=f"Something else {cut}"))
+            self.assertTrue(self.hub_has(f"Cut off at {cut}"), cut)
+        self.assertEqual(sh("git", "-C", str(self.a), "status", "--porcelain"), "")
+        self.assertIn("Cut off at commit", (self.a / "projects/app/SUMMARY.md").read_text())
+
+    def test_killed_at_any_moment(self):
+        self.save(dict(type="goal", text="Go"))
+        env = dict(os.environ, AI_ASSETS_DIR=str(self.a))
+        for i in range(8):
+            p = subprocess.Popen([sys.executable, s.__file__, "save_records", json.dumps(dict(project="app", records=[dict(type="decision", text=f"Killed number {i}")]))], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(0.15 + 0.07 * i)
+            p.kill(), p.wait()
+        for lock in (self.a / ".git").rglob("*.lock"):
+            os.utime(lock, (1, 1))
+        time.sleep(0.5)  # a git it had started may still be finishing
+        self.save(dict(type="decision", text="After all that"))
+        here = {r["text"] for r in s.load("app")[0]}
+        self.at(self.b), self.ok("open_project", project="app")
+        self.assertEqual({r["text"] for r in s.load("app")[0]}, here)
+
+    def test_a_slow_line_loses_nothing(self):
+        self.save(dict(type="goal", text="Go"))
+        real = s.git
+        def closed(*a, **k):  # the session ends while git waits for GitHub
+            if a[0] in ("pull", "push"):
+                raise KeyboardInterrupt
+            return real(*a, **k)
+        with mock.patch.object(s, "PULL_EVERY", 9999), mock.patch.object(s, "git", closed), self.assertRaises(KeyboardInterrupt):
+            s.call("save_records", dict(project="app", records=[dict(type="decision", text="Just before closing")]), "Test")
+        self.assertIn("Just before closing", sh("git", "-C", str(self.a), "log", "-1", "--format=%s"))
+
+    def test_saved_offline_goes_out_when_the_line_is_back(self):
+        self.save(dict(type="goal", text="Go"))
+        away = self.hub.with_name("away")
+        self.hub.rename(away)
+        for _ in range(2):  # sent twice, it is still not on GitHub, and says so
+            self.assertIn("not on GitHub yet", self.ok("save_records", project="app", records=[dict(type="decision", text="Offline choice")])["sync"])
+        self.assertIn("other computers don't have them", self.ok("open_project", project="app")["sync"])
+        away.rename(self.hub)
+        self.assertNotIn("sync", self.ok("open_project", project="app"))  # reading is enough
+        self.assertTrue(self.hub_has("Offline choice"))
+
+    def test_many_computers_at_once(self):
+        self.save(dict(type="goal", text="Go"))
+        copies = [Path(self.tmp.name) / f"c{i}" for i in range(8)]
+        [sh("git", "clone", "-q", str(self.hub), str(c)) for c in copies]
+        ps = [subprocess.Popen([sys.executable, s.__file__, "save_records", json.dumps(dict(project="app", records=[dict(type="work", name=f"job-{i}", status="doing", next="go on", text=f"Part {i} is done")]))],
+                               env=dict(os.environ, AI_ASSETS_DIR=str(c)), stdout=subprocess.PIPE, text=True) for i, c in enumerate(copies)]
+        self.assertEqual([json.loads(p.communicate()[0]).get("sync") for p in ps], [None] * 8)
+        self.at(self.b), self.ok("open_project", project="app")
+        self.assertEqual(len([r for r in s.load("app")[0] if r["type"] == "work"]), 8)
+
+    def test_a_full_disk_saves_all_or_nothing_and_says_so(self):
+        real, n = s.put, []
+        def full(f, body):
+            n.append(f)
+            if len(n) == 2:
+                raise OSError(28, "No space left on device")
+            real(f, body)
+        with mock.patch.object(s, "put", full):
+            self.assertIn("Not saved", self.no("save_records", project="app", records=[dict(type="decision", text="One"), dict(type="decision", text="Two")]))
+        self.assertEqual(s.load()[0], [])
+
+    def test_a_failed_delete_is_not_half_done(self):
+        one = self.save(dict(type="decision", text="Keep or not"))[0]
+        (self.a / ".git/index.lock").touch()
+        self.no("change_record", id=one["id"], do="delete")
+        self.assertEqual([r["id"] for r in s.load("app")[0]], [one["id"]])
+
+    def test_one_damaged_file_does_not_stop_the_rest(self):
+        self.save(dict(type="goal", text="Go"))
+        for i, body in enumerate(("", "---\nname: \"x\"\n---\n\nno status\n", "---\n<<<<<<< HEAD\nid: 1\n---\n\nhalf\n", "---\nat: 5\nname: 3\nstatus: \"doing\"\n---\n\nx\n", "---\nreplaces: 5\nname: \"z\"\nstatus: \"doing\"\n---\n\nx\n")):
+            f = self.a / "projects/app/work" / f"broken{i}.md"
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(body)
+            got = self.ok("open_project", project="app")
+            self.assertEqual(got["unreadable_files"], [f"projects/app/work/broken{i}.md"], body)
+            self.assertIn("unreadable_files are damaged", got["next"])
+            self.save(dict(type="decision", text=f"Decision number {i}"))
+            f.unlink()
+        words_ = self.a / "processing/app/SEARCH-WORDS.tsv"
+        words_.parent.mkdir(parents=True)
+        words_.write_bytes(b"x\t\xff\xfe\n")
+        self.ok("open_project", project="app")
+
+    def test_text_comes_back_as_it_went_in(self):
+        self.save(dict(type="work", name="site", status="doing", text="A\u2028B\0", next="one\u2028status: done", where="a\x85b"), dict(type="decision", text="half an emoji \ud83d here"))
+        self.at(self.b), self.ok("open_project", project="app")
+        by = {r["type"]: r for r in s.load("app")[0]}
+        self.assertEqual([by["work"][k] for k in ("text", "next", "where", "status")], ["A\nB", "one\nstatus: done", "a\nb", "doing"])
+        self.assertIn("half an emoji", by["decision"]["text"])
+        f = s.path_of(by["work"])  # one written before this was cleaned
+        f.write_text(f.read_text().replace('next: "one\\nstatus: done"', 'next: "one\u2028two"'))
+        self.assertEqual(next(r for r in s.load("app")[0] if r["type"] == "work")["next"], "one\u2028two")
+
+    def test_two_tasks_never_share_a_shortened_name(self):
+        w = lambda name: dict(type="work", name=name, status="doing", text="x " + name, next="go")
+        for name in ("improve-the-checkout-page-conversion-for-mobile", "首页 redesign"):
+            self.assertIn("name: English letters", self.no("save_records", project="app", records=[w(name)]))
+        self.assertEqual(self.save(w("Checkout, mobile"))[0]["name"], "checkout-mobile")
+
+    def test_settling_a_clash_with_one_of_the_two(self):
+        a = self.save(dict(type="work", name="site", status="doing", text="Version A", next="go"))[0]
+        b = s.record("app", "work", "Version B", "B", name="site", status="doing", next="go")
+        s.write([b], "b")
+        self.assertEqual(len(self.ok("open_project", project="app")["clashes"]), 1)
+        self.save(dict(type="work", name="site", status="doing", text="Version A", next="go", replaces=[a["id"], b["id"]]))
+        self.assertNotIn("clashes", self.ok("open_project", project="app"))
+        c, d = self.save(dict(type="decision", text="Sell in May"), dict(type="decision", text="Wait until June"))
+        self.save(dict(type="decision", text="Sell in May", replaces=[d["id"]]))
+        self.assertEqual([r["text"] for r in s.load("app")[0] if r["type"] == "decision" and r["state"] != "replaced"], ["Sell in May"])
+
+    def test_only_records_are_sent(self):
+        self.save(dict(type="goal", text="Go"), project="程序")
+        a = str(self.a)
+        sh("git", "-C", a, "checkout", "-qb", "feature")
+        (self.a / "code.py").write_text("half finished"), sh("git", "-C", a, "add", "code.py"), sh("git", "-C", a, "commit", "-qm", "WIP")
+        for i in range(2):
+            self.save(dict(type="decision", text=f"Said on a branch {i}"), project="程序")
+            self.assertTrue(self.hub_has(f"Said on a branch {i}"))
+        self.at(self.b), self.save(dict(type="decision", text="From b"), project="程序"), self.at(self.a)
+        self.ok("open_project", project="程序")
+        self.assertEqual(len(s.load("程序")[0]), 4)
+        self.assertNotIn("code.py", sh("git", "-C", str(self.hub), "ls-tree", "--name-only", "main"))
+        self.assertIn(".gitattributes", sh("git", "-C", str(self.hub), "ls-tree", "--name-only", "main"))
+        self.assertEqual((self.a / "code.py").read_text(), "half finished")
+        self.assertIn("WIP", sh("git", "-C", a, "log", "--format=%s", "feature"))
+
+    def test_the_start_hook_works_after_a_cut_off_write_and_with_odd_files(self):
+        self.save(dict(type="goal", text="Hand this over"), project="proj")
+        d = Path(self.tmp.name) / "proj"
+        sh("git", "init", "-q", str(d)), (d / "f").write_text("x"), sh("git", "-C", str(d), "add", "-A"), sh("git", "-C", str(d), "commit", "-qm", "x")
+        start = lambda i: s.hook(dict(hook_event_name="SessionStart", cwd=str(d), session_id=i))
+        start("1")
+        for f in (self.a / ".git/ai-assets-hook").iterdir():
+            f.write_text("")
+        self.assertIn("Hand this over", start("2"))
+        (d / "f").write_bytes("旧内容".encode("gbk"))
+        self.assertIn("Hand this over", start("3"))
+
+    def test_a_long_list_of_work_leaves_room_for_what_was_turned_down(self):
+        rows = [s.record("app", "goal", "Sell cards", "T")] + [s.record("app", "rejected", f"Turned down {i} " + "x" * 200, "T") for i in range(12)]
+        rows += [s.record("app", "decision", f"Decided {i} " + "x" * 200, "T") for i in range(30)]
+        rows += [s.record("app", "work", f"Layout {i} " + "y" * 500, "T", name=f"job-{i}", status="doing", next="layout " + "z" * 200) for i in range(12)]
+        s.write(rows, "x")
+        got = self.ok("open_project", project="app", task="layout")
+        seen = json.dumps([got["records"], got["for_this_task"], got["rejected_not_shown"]])
+        self.assertIn("Sell cards", seen)
+        self.assertEqual([i for i in range(12) if f"Turned down {i} " not in seen], [])
+        self.assertIn("Don't propose them", got["next"])
+        self.assertEqual(len(got["open_work"]), 12)
+
     def test_persons_own_edits_are_left_alone(self):
         (self.a / "mine.txt").write_text("draft"), (self.a / ".gitattributes").write_text(ATTR + "# mine\n")
         self.save(dict(type="goal", text="Go"))
@@ -214,6 +395,28 @@ class Library(unittest.TestCase):
         self.assertEqual(got(), [("excerpt", "Their yes")])
         self.save(w("excerpt", "done", "Shipped", next="None. Commit if they ask."))
         self.assertNotIn("work", self.ok("open_project", project="app")["records"])
+
+    def test_the_next_app_hears_what_is_finished_and_what_else_is_open(self):
+        w = lambda name, status, text, **k: dict(type="work", name=name, status=status, text=text, **k)
+        self.assertIn("Save as you go", self.ok("open_project", project="app")["next"])  # nothing saved yet: no hook may be there to remind
+        self.save(w("page", "done", "Hero and gallery are built and checked on a phone"))
+        got = self.save(w("page", "done", "Main colour is dark green"))[0]
+        self.assertIn("Hero and gallery", got["before"])  # the new state left out what the old one had
+        self.assertNotIn("before", self.save(w("page", "done", "Hero and gallery are built and checked on a phone. Main colour is dark green"))[0])
+        self.save(w("form", "waiting", "Paused", next="Name and email only"))
+        got = self.ok("open_project", project="app", task="go on from last time")
+        self.assertIn("Hero and gallery", got["finished"][0])
+        self.assertNotIn("open_work", got)
+        self.assertIn("Save as you go", got["next"])
+        self.save(w("prices", "doing", "Asked", next="Their answer"))
+        got = self.ok("open_project", project="app", task="go on from last time")
+        self.assertEqual([x.split()[0] for x in got["open_work"]], ["prices", "form"])
+        self.assertIn("names no task, and 2 are unfinished", got["next"])
+        self.assertIn("Take prices", got["next"])
+        self.assertNotIn("names no task", self.ok("open_project", project="app", task="the form with name and email")["next"])  # they named one
+        small = self.ok("open_project", project="app", task="go on from last time", small=True)  # as measured with a local model: nothing added
+        self.assertFalse({"open_work", "finished"} & set(small))
+        self.assertNotIn("Save as you go", small["next"])
 
     def test_hooks(self):
         work = Path(self.tmp.name) / "my-app"
