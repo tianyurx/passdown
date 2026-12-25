@@ -1,5 +1,6 @@
 """python3 -m unittest      Real git, with a local folder in place of GitHub."""
 import contextlib
+import io
 import json
 import os
 import re
@@ -309,6 +310,121 @@ class Library(unittest.TestCase):
         self.assertEqual([i for i in range(12) if f"Turned down {i} " not in seen], [])
         self.assertIn("Don't propose them", got["next"])
         self.assertEqual(len(got["open_work"]), 12)
+
+    # Files that nobody committed
+
+    def copies(self):
+        """{branch: {file: content}} of the backups on GitHub"""
+        hub = str(self.hub)
+        return {b: {n: subprocess.run(["git", "-C", hub, "show", f"{b}:{n}"], check=True, capture_output=True).stdout for n in sh("git", "-C", hub, "ls-tree", "-r", "-z", "--name-only", b).split("\0") if n}
+                for b in sh("git", "-C", hub, "for-each-ref", "--format=%(refname:short)", "refs/heads/backup").split()}
+
+    def test_files_nobody_committed_are_copied_to_github(self):
+        self.save(dict(type="goal", text="Go"))
+        before = sh("git", "-C", str(self.hub), "rev-parse", "main")
+        lib = self.a / "library/计划"
+        lib.mkdir(parents=True)
+        (lib / "plan one.md").write_text("draft 1"), (lib / "p.png").write_bytes(b"\x89PNG\0\xff"), (self.a / ".gitattributes").write_text(ATTR + "# mine\n")
+        status = sh("git", "-C", str(self.a), "status", "--porcelain")
+        self.assertNotIn("backup", self.ok("open_project", project="app"))  # copied, and fresh: nothing to tell
+        (branch, files), = self.copies().items()
+        self.assertEqual(files, {"library/计划/plan one.md": b"draft 1", "library/计划/p.png": b"\x89PNG\0\xff", ".gitattributes": (ATTR + "# mine\n").encode()})
+        self.assertEqual(sh("git", "-C", str(self.a), "status", "--porcelain"), status)  # nothing here changed
+        self.assertEqual(sh("git", "-C", str(self.hub), "rev-parse", "main"), before)
+        self.ok("open_project", project="app")
+        self.assertEqual(sh("git", "-C", str(self.hub), "rev-list", "--count", branch).strip(), "1")  # the same files once
+        (lib / "plan one.md").write_text("draft two")
+        self.save(dict(type="decision", text="Saving looks too"))
+        self.assertEqual(self.copies()[branch]["library/计划/plan one.md"], b"draft two")
+        self.assertEqual(sh("git", "-C", str(self.hub), "show", f"{branch}~1:library/计划/plan one.md"), "draft 1")
+
+    def test_forgotten_files_are_mentioned_until_they_are_committed(self):
+        self.save(dict(type="goal", text="Go"))
+        (self.a / "library").mkdir()
+        f = self.a / "library/old.md"
+        f.write_text("x"), os.utime(f, (1, 1))
+        got = self.ok("open_project", project="app")
+        self.assertIn("1 have a copy on GitHub, in the branch backup/", got["backup"]["said"])
+        self.assertIn("backup: tell the person", got["next"])
+        self.assertNotIn("backup", self.ok("open_project", project="app", small=True))
+        sh("git", "-C", str(self.a), "add", "library"), sh("git", "-C", str(self.a), "commit", "-qm", "mine")
+        self.assertIn("backup", self.ok("open_project", project="app"))  # committed, but still only here
+        sh("git", "-C", str(self.a), "push", "-q", "origin", "HEAD:main")
+        self.assertNotIn("backup", self.ok("open_project", project="app"))
+        self.assertEqual(len(self.copies()), 1)  # the last copy stays
+
+    def test_keys_and_huge_files_are_not_copied_but_named(self):
+        self.save(dict(type="goal", text="Go"))
+        lib = self.a / "library"
+        lib.mkdir()
+        for name, body in {".env": "A=1", "AuthKey.p8": "x", "notes.md": "use AKIA" + "ABCDEFGHIJKLMNOP", "big.bin": "x" * 5000, "code.js": "const token = readToken();", "skip.pyc": "x"}.items():
+            (lib / name).write_text(body)
+        (self.a / ".git/info/exclude").write_text("*.pyc\n")
+        sh("git", "init", "-q", str(lib / "other")), (lib / "other/f").write_text("x")
+        with mock.patch.object(s, "COPY_MAX", 4000):
+            got = self.ok("open_project", project="app")
+        (files,) = self.copies().values()
+        self.assertEqual(list(files), ["library/code.js"])
+        self.assertEqual([x.split(" (")[0] for x in got["backup"]["no_copy"]], ["library/.env", "library/AuthKey.p8", "library/big.bin", "library/notes.md", "library/other/"])
+        self.assertNotIn("AKIA", json.dumps(got))
+
+    def test_a_backup_that_fails_is_told_and_tried_again_later(self):
+        self.save(dict(type="goal", text="Go"))
+        (self.a / "plan.md").write_text("x")
+        real, pushes = s.git, []
+        def refuse(*a, **k):
+            if a[0] == "push":
+                pushes.append(a)
+                return False, "error: refused"
+            return real(*a, **k)
+        with mock.patch.object(s, "git", refuse):
+            for _ in range(2):
+                got = self.ok("open_project", project="app")
+        self.assertIn("The backup failed (error: refused)", got["backup"]["said"])
+        self.assertEqual(len(pushes), 1)
+        with mock.patch.object(s, "COPY_RETRY", 0):
+            self.assertNotIn("backup", self.ok("open_project", project="app"))
+        self.assertEqual(len(self.copies()), 1)
+        with mock.patch.object(s, "only_here", side_effect=RuntimeError), contextlib.redirect_stderr(io.StringIO()):
+            self.ok("open_project", project="app")
+
+    def test_nothing_is_copied_to_a_public_repository(self):
+        self.save(dict(type="goal", text="Go"))
+        (self.a / "plan.md").write_text("x")
+        for seen in (True, None):
+            with mock.patch.object(s, "public", lambda url: seen):
+                self.ok("open_project", project="app")
+        self.assertEqual(self.copies(), {})
+
+    def test_the_daily_job(self):
+        self.save(dict(type="goal", text="Go"))
+        def daily():
+            p = subprocess.run([sys.executable, s.__file__, "backup"], env=dict(os.environ, AI_ASSETS_DIR=str(self.a)), capture_output=True, text=True)
+            return p.returncode, p.stdout
+        self.assertEqual((daily()[0], daily()[1].strip().endswith("Records are on GitHub.")), (0, True))
+        (self.a / "plan.md").write_text("x")
+        self.assertIn("1 files are not committed; 1 have a copy in backup/", daily()[1])
+        self.assertEqual(len(self.copies()), 1)
+        self.hub.rename(self.hub.with_name("away"))
+        code, said = daily()
+        self.assertEqual((code, "Couldn't fetch" in said), (1, True))
+
+    def test_search_words_cut_off_before_the_commit(self):
+        one = self.save(dict(type="decision", text="Blue"))[0]
+        words_ = lambda w: dict(project="app", items=[dict(id=one["id"], also=w)])
+        self.ok("add_search_words", **words_("first"))
+        with mock.patch.object(s, "commit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            s.call("add_search_words", words_("second"), "Test")
+        self.save(dict(type="decision", text="Something else"))
+        self.at(self.b), self.ok("open_project", project="app")
+        self.assertEqual(next(r for r in s.load("app")[0] if r["id"] == one["id"])["also"], "second")
+
+    def test_two_computers_keep_their_copies_apart(self):
+        self.save(dict(type="goal", text="Go"))
+        for where in (self.a, self.b):
+            (where / "plan.md").write_text(where.name)
+            self.at(where), self.ok("open_project", project="app")
+        self.assertEqual(sorted(x["plan.md"] for x in self.copies().values()), [b"a", b"b"])
 
     def test_persons_own_edits_are_left_alone(self):
         (self.a / "mine.txt").write_text("draft"), (self.a / ".gitattributes").write_text(ATTR + "# mine\n")

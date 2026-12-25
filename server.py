@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import random
 import re
 import shlex
@@ -66,12 +67,18 @@ ASK_EVERY = 900      # seconds between two reminders to save in one session: eac
 PULL_EVERY = 30      # seconds between two pulls for reading
 PUSH_FOR = 45        # seconds to keep trying when other computers push at the same moment
 STALE = 120          # seconds after which a lock that git left behind belongs to nobody
+COPY_MAX = 20_000_000  # bytes of one file that a backup takes
+COPY_ALL = 200_000_000  # and of all of them
+COPY_RETRY = 600     # seconds before a backup that failed is tried again, so that no open_project waits for it each time
+COPY_OLD = 86400     # seconds after which files that are only backed up are mentioned: someone probably forgot to commit them
 OURS = ("projects", "processing", "README.md", "PROCESSING.md")  # what this server writes. Nothing else in the repository is sent
-SECRET = re.compile(
+KEYS = (
     r"-----BEGIN [A-Z ]*PRIVATE KEY|\b(?:sk|pk|rk)[-_](?:live|test|proj|ant)[-_A-Za-z0-9]{8,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_\w{20,}"
     r"|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[\w-]{10,}|\bwhsec_\w{10,}|\beyJ[\w-]{15,}\.[\w-]{15,}\.|\bAIza[\w-]{30,}|\bGOCSPX-[\w-]{20,}|\bya29\.[\w-]{20,}|\bglpat-[\w-]{20,}|\bnpm_[A-Za-z0-9]{30,}|\bhf_[A-Za-z0-9]{30,}|\bpypi-[\w-]{40,}|\bSG\.[\w-]{16,}\.[\w-]{16,}|\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}"
-    r"|\b\d{8,10}:[A-Za-z0-9_-]{35}\b|discord(?:app)?\.com/api/webhooks/\d+/|hooks\.slack\.com/services/T|\bAGE-SECRET-KEY-1|://[^/\s:@]+:[^/\s:@]+@"
-    r"|(?:password|passwd|api[ _-]?key|secret|token|密码|口令|密钥)\s*(?:is|=|:|：|是|为)\s*[^\s,，。]{6,}", re.I)
+    r"|\b\d{8,10}:[A-Za-z0-9_-]{35}\b|discord(?:app)?\.com/api/webhooks/\d+/|hooks\.slack\.com/services/T|\bAGE-SECRET-KEY-1|://[^/\s:@]+:[^/\s:@]+@")
+SECRET = re.compile(
+    KEYS + r"|(?:password|passwd|api[ _-]?key|secret|token|密码|口令|密钥)\s*(?:is|=|:|：|是|为)\s*[^\s,，。]{6,}", re.I)
+KEY_FILE = re.compile(r"(?:^|/)(?:\.env[^/]*|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]*\.(?:pem|p8|p12|pfx|key|keystore|jks|mobileprovision))$", re.I)
 CARD = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 CONTACT = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+|\+\d[\d ()-]{7,}\d|\b1[3-9]\d{9}\b")
 
@@ -204,7 +211,7 @@ def git(*args, wait=20, index=None, feed=None):
     env.setdefault("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=8")
     try:
         p = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, encoding="utf-8", errors="replace", timeout=wait, env=env, **(dict(input=feed) if feed is not None else dict(stdin=subprocess.DEVNULL)))
-        return p.returncode == 0, (p.stdout + p.stderr).strip()
+        return p.returncode == 0, (p.stdout + p.stderr).lstrip("\n").rstrip()  # git status starts a line with a space that counts
     except subprocess.TimeoutExpired:
         return False, "timed out"
 
@@ -298,11 +305,117 @@ def fresh():
         with lock():
             heal()
             problem = pull()
+        if not problem:
+            backup()
         if problem:
             return dict(sync=f"Couldn't fetch the newest records ({problem}). This is the copy on this computer." + (" Some records saved here are not on GitHub yet, so other computers don't have them." if waiting() else ""))
         return write([], "Send what was saved earlier") if waiting() else {}
     except Refused as e:  # reading goes on
         return dict(sync=str(e))
+
+
+# Files next to the records, such as plans and pictures an app put into the library's folder, are committed by whoever makes them. Until then they are
+# only on this computer. backup() copies them to a branch of their own on GitHub: nothing here is committed, changed or moved for it.
+
+def only_here():
+    """Files in the library's folder that no branch on GitHub has as they are here: not committed, or committed and not pushed. The server's own pages and records have their own way out."""
+    ok, said = git("status", "--porcelain", "-z", "-uall", "--no-renames")
+    names = [x[3:] for x in said.split("\0") if x and "D" not in x[:2]] if ok else []
+    ok, said = git("log", "--format=", "--name-only", "-z", "HEAD", "--not", "--remotes=origin")
+    names += [x for x in said.split("\0") if x and x.split("/")[0] not in OURS] if ok else []
+    return [x for x in sorted(set(names)) if os.path.lexists(ROOT / x)]
+
+
+def copy_state():
+    try:
+        d = json.loads((ROOT / ".git" / "ai-assets-backup.json").read_text("utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("branch"), str) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def copyable(name, room):
+    """Why a file must stay here, or nothing."""
+    f = ROOT / name
+    if f.is_symlink():
+        return ""
+    if not f.is_file():
+        return "a repository of its own"
+    if KEY_FILE.search(name):
+        return "looks like a key or password file"
+    if f.stat().st_size > min(COPY_MAX, room):
+        return "too large"
+    return "holds what looks like a password or key" if re.search(KEYS, f.read_bytes().decode("utf-8", "replace")) else ""
+
+
+def backup():
+    """Called with the lock held, after a pull. It never stops reading or saving."""
+    try:
+        names, was = only_here(), copy_state()
+        state = ROOT / ".git" / "ai-assets-backup.json"
+        if not names:
+            if was.get("files"):
+                put(state, json.dumps(dict(was, files=0, skipped=[], failed="", seen="")).encode())
+            return
+        stats = {n: os.lstat(ROOT / n) for n in names}
+        seen = hashlib.sha256(repr([(n, x.st_mtime_ns, x.st_size) for n, x in stats.items()]).encode("utf-8", "surrogatepass")).hexdigest()
+        if was.get("seen") == seen and (not was.get("failed") or time.time() - was.get("tried", 0) < COPY_RETRY):
+            return
+        if public(remote()) is not False:
+            return
+        take, skipped, room = [], [], COPY_ALL
+        for n in names:
+            why = copyable(n, room)
+            if why:
+                skipped.append(f"{n} ({why})")
+            else:
+                take.append(n)
+                room -= stats[n].st_size
+        branch = was.get("branch") or f"backup/{re.sub(r'[^a-z0-9]+', '-', platform.node().lower()).strip('-')[:30] or 'computer'}-{uuid.uuid4().hex[:6]}"
+        now = dict(branch=branch, commit=was.get("commit", ""), files=len(names), copied=len(take), skipped=skipped, failed="", seen=seen, tried=time.time(), oldest=min(x.st_mtime for x in stats.values()))
+        if take:
+            ok, said = snapshot(take, branch, now["commit"])
+            now.update(dict(commit=said) if ok else dict(failed=reason(said)))
+        put(state, json.dumps(now, ensure_ascii=False).encode("utf-8", "replace"))
+    except Exception as e:
+        print(f"backup: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def snapshot(names, branch, last):
+    """(True, commit) or (False, why). The branch holds only these files; each change adds a commit, so earlier copies stay."""
+    index = ROOT / ".git" / "ai-assets-index"
+    index.unlink(missing_ok=True)
+    try:
+        ok, said = git("update-index", "--add", "-z", "--stdin", index=index, feed="".join(n + "\0" for n in names), wait=60)
+        if ok:
+            ok, said = git("write-tree", index=index)
+        if not ok:
+            return False, said
+        if last and git("rev-parse", last + "^{tree}") == (True, said):
+            return True, last
+        parent = ["-p", last] if last and git("cat-file", "-e", last + "^{commit}")[0] else []
+        ok, made = git("commit-tree", said, *parent, "-m", f"Backup of {len(names)} files that are not committed yet")
+        if not ok:
+            return False, made
+        ok, said = git("push", "-q", "origin", f"{made}:refs/heads/{branch}", wait=60)
+        return (True, made) if ok else (False, said)
+    finally:
+        index.unlink(missing_ok=True)
+
+
+def copy_note():
+    """What the person should hear about files that are only on this computer; nothing while a fresh change is safely copied."""
+    d = copy_state()
+    if not d.get("files") or not (d.get("failed") or d.get("skipped") or time.time() - d.get("oldest", time.time()) > COPY_OLD):
+        return {}, ""
+    said = f"{d['files']} files in the library's folder ({ROOT}) are not committed and pushed."
+    if d.get("failed"):
+        said += f" The backup failed ({d['failed']}), so they may be only on this computer."
+    elif d.get("copied"):
+        said += f" {d['copied']} have a copy on GitHub, in the branch {d['branch']}."
+    if d.get("skipped"):
+        said += " No copy was made of those under no_copy."
+    return dict(backup=dict(said=said, **(dict(no_copy=d["skipped"][:20]) if d.get("skipped") else {}))), "backup: tell the person in one line. Commit such files only if they come from the work you do now."
 
 
 def left_behind():
@@ -612,6 +725,10 @@ def open_project(a, app):
         say.append("rejected_not_shown: options they turned down, shortened. Don't propose them.")
     if more:
         say.append("Not everything fits here. Before you decide or try something, look through list_records for this project, or find_records with its words, and open what matters by id.")
+    if not small:
+        told, ask = copy_note()
+        out.update(told)
+        say += [ask] if ask else []
     if bad:
         say.append("Files under unreadable_files are damaged, so something may be missing here: tell the person.")
     if out.get("clashes"):
@@ -1411,6 +1528,13 @@ def main():
         if out:
             print(out)
         return 0
+    if sys.argv[1:] == ["backup"]:  # for a daily job on a computer that is on but where no app opens the library
+        there()
+        (ROOT / ".git" / "ai-assets-pulled").unlink(missing_ok=True)
+        said, d = fresh().get("sync", ""), copy_state()
+        print(f"{datetime.now():%Y-%m-%d %H:%M} " + (said or "Records are on GitHub.") + (f" {d['files']} files are not committed; {d.get('copied', 0)} have a copy in {d['branch']}." if d.get("files") else "")
+              + (f" Failed: {d['failed']}." if d.get("failed") else "") + (f" No copy: {', '.join(d['skipped'])}." if d.get("skipped") else ""), flush=True)
+        return int(bool(said or d.get("failed")))
     if len(sys.argv) > 1:
         got, bad = call(sys.argv[1], json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}, "command line")
         print(json.dumps(got, ensure_ascii=False, indent=2))
